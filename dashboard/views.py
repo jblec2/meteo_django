@@ -3,12 +3,22 @@ import datetime
 import io
 import zipfile
 import requests
+import time
 from pandas import date_range
-from django.http import HttpResponse
+from django.http import HttpResponse, FileResponse
 from django.urls import reverse
 from .models import EnvcaWeatherInventory
-from .utils import TIMEFRAME_MAPPING, build_bulk_data_url
+from .utils import build_bulk_params, download_periods, period_filename, fetch_csv, MAX_REQUESTS, TIMEFRAME_MAPPING
 from django.views import generic
+from django.utils.text import slugify
+
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "text/csv,text/html;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-CA,en;q=0.9",
+    "Referer": "https://climate.weather.gc.ca/historical_data/search_historic_data_e.html",
+    }
 
 
 class MapView(generic.ListView):
@@ -43,6 +53,7 @@ class MapView(generic.ListView):
         ]
         context["amount"] = len(stations)
         return context
+
 
 class DownloadView(generic.DetailView):
     model = EnvcaWeatherInventory
@@ -85,23 +96,36 @@ class DownloadView(generic.DetailView):
             return "Please enter valid dates."
         if date_begin > date_end:
             return "The beginning date must be before the end date."
+        if not self.get_context_data()["available_freqs"][params["freq"]]:
+            return "This station has no data for that frequency."
+        n = sum(1 for _ in download_periods(params["freq"], date_begin, date_end))
+        if n > MAX_REQUESTS:
+            return f"That range needs {n} downloads; please select a shorter range (max {MAX_REQUESTS})."
         return None
+
 
     def _download(self, params):
         station = self.object
         freq = params["freq"]
-        date_begin = datetime.date.fromisoformat(params["date_beginning"])
-        date_end = datetime.date.fromisoformat(params["date_end"])
+        begin = datetime.date.fromisoformat(params["date_beginning"])
+        end = datetime.date.fromisoformat(params["date_end"])
 
         buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-            for month_start in date_range(start=date_begin.replace(day=1), end=date_end, freq="MS"):
-                url = build_bulk_data_url(station.station_id, month_start.year, month_start.month, freq)
-                response = requests.get(url, timeout=30)
-                response.raise_for_status()
-                filename = f"{station.name}_{station.station_id}_{month_start.year}_{month_start.month:02d}.csv"
-                zf.writestr(filename, response.content)
+        with requests.Session() as session, zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+            session.headers.update(BROWSER_HEADERS)
+            for i, (year, month) in enumerate(download_periods(freq, begin, end)):
+                if i:
+                    time.sleep(0.5)  # be polite to the server
+                content = fetch_csv(
+                    session,
+                    build_bulk_params(station.station_id, year, month, freq),
+                )
+                zf.writestr(period_filename(station, freq, year, month), content)
 
-        response = HttpResponse(buffer.getvalue(), content_type="application/zip")
-        response["Content-Disposition"] = f'attachment; filename="{station.name}_{station.station_id}_{freq}.zip"'
-        return response
+        buffer.seek(0)
+        return FileResponse(
+            buffer,
+            as_attachment=True,
+            filename=f"{slugify(station.name)}_{station.station_id}_{freq}.zip",
+            content_type="application/zip",
+        )
